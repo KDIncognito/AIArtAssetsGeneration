@@ -1,2 +1,13 @@
-rembg
-opencv-python
+# Core Machine Learning Frameworks
+torch>=2.0.0
+torchvision>=0.15.0
+
+# Image Processing Libraries
+Pillow>=9.5.0
+numpy>=1.24.0
+
+# AI Super-Resolution Models
+realesrgan>=0.3.0
+
+# User Interface Framework
+gradio>=4.0.0
