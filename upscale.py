@@ -128,8 +128,8 @@ with gr.Blocks(title="AI Asset Engine", theme=gr.themes.Default(primary_hue="blu
     )
     
     with gr.Row():
-        run_btn = gr.Button("🚀 Execute Real-ESRGAN Upscaler", variant="primary", scale=4)
-        shutdown_btn = gr.Button("🛑 Shut Down App", variant="stop", scale=1)
+        run_btn = gr.Button("Upscale with ESRGAN", variant="primary", scale=4)
+        shutdown_btn = gr.Button("🛑 Shut Down", variant="stop", scale=1)
         
     output_log = gr.Textbox(label="Execution Summary Status Updates", lines=5)
 
