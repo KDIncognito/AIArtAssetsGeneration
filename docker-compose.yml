@@ -1,16 +1,17 @@
 version: '3.8'
-
 services:
   upscaler-app:
-    image: ai-gradio-upscaler # Make sure this matches the name printed when you ran 'docker load'
+    image: ai-gradio-upscaler
+    build: .
     ports:
       - "7860:7860"
     volumes:
-      - ~:/host_home
+        # Links your physical Windows Downloads folder straight to the script's target
+      - "${USERPROFILE}/Downloads:/host_home/Downloads"
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
-              capabilities: [ gpu, compute ]
+              count: 1
+              capabilities: [gpu]

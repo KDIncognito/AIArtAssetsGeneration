@@ -9,7 +9,7 @@ from PIL import Image
 import numpy as np
 
 # ==========================================
-# RUNTIME ENVIRONMENT PATCH
+# RUNTIME ENVIRONMENT & HARDWARE PATCH
 # ==========================================
 try:
     from torchvision.transforms import functional as F
@@ -22,6 +22,10 @@ except ImportError:
 from realesrgan import RealESRGANer
 from basicsr.archs.rrdbnet_arch import RRDBNet
 
+if torch.cuda.is_available():
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+
 TARGET_DPI = 460
 MODEL_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 CONTAINER_ROOT = "/host_root"
@@ -29,112 +33,213 @@ CONTAINER_ROOT = "/host_root"
 def initialize_upscaler():
     model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    upscaler = RealESRGANer(scale=4, model_path=MODEL_URL, model=model, tile=400, tile_pad=10, pre_pad=0, device=device)
+    upscaler = RealESRGANer(scale=4, model_path=MODEL_URL, model=model, tile=200, tile_pad=32, pre_pad=0, device=device, half=False)
     return upscaler, device.type
 
 print("Warming up engine weights...")
 upscaler, dev_type = initialize_upscaler()
 
+# Try loading rembg cleanly
+try:
+    from rembg import remove as rembg_remove
+    REMBG_AVAILABLE = True
+except ImportError:
+    REMBG_AVAILABLE = False
+
 # ==========================================
 # AUTOMATED PATH CALCULATOR
 # ==========================================
-CONTAINER_HOME = "/host_home"
+OUTPUT_ROOT = "/host_home/Downloads"
 
 def find_host_downloads_dir():
-    """
-    Directly routes to the Downloads folder inside the mounted host home directory.
-    Works flawlessly across both macOS (~/Downloads) and Windows (C:\\Users\\Name\\Downloads).
-    """
-    # Standard macOS path layout or direct Windows home mapping layout
-    direct_downloads = os.path.join(CONTAINER_HOME, "Downloads")
-    if os.path.exists(direct_downloads):
-        return direct_downloads
-
-    # Fallback backup check in case of custom system username nesting structures
-    if os.path.exists(CONTAINER_HOME):
-        for sub_item in os.listdir(CONTAINER_HOME):
-            potential_nested_download = os.path.join(CONTAINER_HOME, sub_item, "Downloads")
-            if os.path.exists(potential_nested_download):
-                return potential_nested_download
-                
-    return CONTAINER_HOME
+    # This now opens the folder inside the Docker tunnel path
+    os.makedirs(OUTPUT_ROOT, exist_ok=True)
+    return OUTPUT_ROOT
 
 # ==========================================
-# PROCESSING ENGINES
+# UPSCALING ENGINE LOGIC
 # ==========================================
-def process_uploaded_files(uploaded_files, progress=gr.Progress()):
+def process_upscale_pipeline(uploaded_files, progress=gr.Progress()):
     if not uploaded_files:
-        return "❌ Error: Please drag and drop or select some files to upscale."
+        return "❌ Error: Please select files to upscale."
         
-    # Get physical downloads location on host machine
     host_downloads = find_host_downloads_dir()
-    
-    # Generate timestamp directory name: output_timeinseconds
     timestamp_folder = f"output_{int(time.time())}"
     target_output_dir = os.path.join(host_downloads, timestamp_folder)
     
-    try:
-        os.makedirs(target_output_dir, exist_ok=True)
-    except Exception as e:
-        return f"❌ Error: Cannot write to host system folder paths. Reason: {e}"
-
-    progress(0, desc="Warming up neural layers...")
+    os.makedirs(target_output_dir, exist_ok=True)
     total = len(uploaded_files)
     success_count = 0
 
     for idx, temp_file_obj in enumerate(uploaded_files):
         temp_path = temp_file_obj.name
         filename = getattr(temp_file_obj, 'orig_name', os.path.basename(temp_path))
+        progress(idx / total, desc=f"AI Reconstruction {idx+1}/{total}")
         
-        progress(idx / total, desc=f"AI Reconstruction {idx+1}/{total}: {filename}")
         output_path = os.path.join(target_output_dir, filename)
 
         try:
-            img = Image.open(temp_path).convert('RGB')
-            img_ndarray = np.array(img)
+            img = Image.open(temp_path)
             
-            output, _ = upscaler.enhance(img_ndarray, outscale=4)
-            final_img = Image.fromarray(output)
+            # --- TRANSPARENCY PRESERVATION PIPELINE ---
+            if img.mode == 'RGBA':
+                # 1. Separate alpha mask from the color data
+                r, g, b, a = img.split()
+                img_rgb = Image.merge('RGB', (r, g, b))
+                
+                # 2. Upscale color data
+                img_ndarray = np.array(img_rgb)
+                output_rgb, _ = upscaler.enhance(img_ndarray, outscale=4)
+                final_rgb = Image.fromarray(output_rgb)
+                
+                # 3. Upscale alpha mask separately (AI requires a 3-channel image input)
+                a_rgb = Image.merge('RGB', (a, a, a))
+                a_ndarray = np.array(a_rgb)
+                output_a, _ = upscaler.enhance(a_ndarray, outscale=4)
+                final_a = Image.fromarray(output_a).convert('L') # Convert back to grayscale
+                
+                # 4. Merge pristine sharp layers back into a high-res RGBA PNG
+                final_img = Image.merge('RGBA', (final_rgb.split()[0], final_rgb.split()[1], final_rgb.split()[2], final_a))
+            else:
+                # Standard fallback for classic non-transparent images
+                img_rgb = img.convert('RGB')
+                img_ndarray = np.array(img_rgb)
+                output, _ = upscaler.enhance(img_ndarray, outscale=4)
+                final_img = Image.fromarray(output)
+            # ------------------------------------------
             
+            # Smart file type handling based on your extension
             if filename.lower().endswith(('.jpg', '.jpeg')):
+                if final_img.mode == 'RGBA':
+                    final_img = final_img.convert('RGB')
                 final_img.save(output_path, dpi=(TARGET_DPI, TARGET_DPI), quality=98, optimize=True)
             else:
+                # This block now completely locks in your transparency layers
                 final_img.save(output_path, dpi=(TARGET_DPI, TARGET_DPI), optimize=True)
+                
             success_count += 1
         except Exception as e:
-            print(f"Failed asset execution processing logic on {filename}: {e}")
+            print(f"Upscale failure on {filename}: {e}")
 
-    # Generate user-friendly feedback text by cleaning internal container paths
-    readable_dest = target_output_dir.replace(CONTAINER_ROOT, "").lstrip("/")
-    return f"🎉 Success! Processed {success_count}/{total} images smoothly.\n\nYour assets have been saved to a fresh directory inside your local Downloads folder:\n📂 {timestamp_folder}"
+    return f"🎉 Processed {success_count}/{total} images.\n📂 Saved inside Downloads to folder: {timestamp_folder}"
+
+# ==========================================
+# AUTOMATED AI BACKGROUND REMOVAL MODULE
+# ==========================================
+def execute_ai_bg_removal(img_path, session_dir, file_paths, current_idx):
+    if not REMBG_AVAILABLE:
+        return None, "❌ Error: 'rembg' package is not installed in the container environment. Please update requirements.txt."
+    if not img_path or not session_dir:
+        return None, "❌ Error: Pipeline session contextual targets missing."
+        
+    try:
+        os.makedirs(session_dir, exist_ok=True)
+        input_img = Image.open(img_path)
+        
+        # Execute U-2-Net semantic silhouette segmentation
+        output_img = rembg_remove(input_img)
+        
+        # Save output strictly as an optimized PNG transparency asset
+        orig_filename = os.path.basename(file_paths[current_idx])
+        base_name, _ = os.path.splitext(orig_filename)
+        output_path = os.path.join(session_dir, f"{base_name}.png")
+        
+        output_img.save(output_path, optimize=True)
+        
+        status_update = f"✨ Magic Cut Success! Background isolated flawlessly via semantic AI. Saved to:\n📂 {os.path.basename(session_dir)}/{base_name}.png"
+        return output_img, status_update
+    except Exception as e:
+        return None, f"❌ Operational loop execution error: {e}"
+
+# ==========================================
+# SESSIONS SYSTEM INTERFACE WRAPPERS
+# ==========================================
+def load_removal_session(uploaded_files):
+    if not uploaded_files:
+        return [], 0, None, "No active file context loaded.", ""
+    host_downloads = find_host_downloads_dir()
+    session_folder_name = f"bg_removal_{int(time.time())}"
+    session_dir_path = os.path.join(host_downloads, session_folder_name)
+    file_paths = [f.name for f in uploaded_files]
+    status_msg = f"🟢 Session Started! Directory: {session_folder_name}\nEditing 1 of {len(file_paths)}: {os.path.basename(file_paths[0])}"
+    return file_paths, 0, file_paths[0], status_msg, session_dir_path
+
+def navigate_session(direction, file_paths, current_idx, session_dir):
+    if not file_paths:
+        return current_idx, None, "❌ Error: Upload assets to initiate context loop.", ""
+    new_idx = current_idx + direction
+    if new_idx < 0 or new_idx >= len(file_paths):
+        return current_idx, file_paths[current_idx], f"⚠️ Bound reached. Editing {current_idx+1} of {len(file_paths)}: {os.path.basename(file_paths[current_idx])}", session_dir
+    img_path = file_paths[new_idx]
+    status_msg = f"Editing {new_idx+1} of {len(file_paths)}: {os.path.basename(img_path)}\n📂 Output Directory: {os.path.basename(session_dir)}"
+    return new_idx, img_path, status_msg, session_dir
 
 def kill_server():
-    print("Kill signal received via Web UI. Exiting...")
     os.kill(os.getpid(), signal.SIGINT)
-    return "Application environment terminated. You can safely close this browser window."
+    return "Application environment terminated."
 
 # ==========================================
-# INTERACTIVE LAYOUT CONFIGURATION
+# INTERACTIVE APPLICATION INTERFACE
 # ==========================================
-with gr.Blocks(title="AI Asset Engine", theme=gr.themes.Default(primary_hue="blue")) as demo:
-    gr.Markdown("# 📱 Bulk Retina Display Image Upscaler")
-    gr.Markdown(f"Hardware Compute Backend: **{dev_type.upper()} Mode**")
-    gr.Markdown("⚡ *Drop your images below. Output directories will automatically compile within your local machine's native Downloads workspace.*")
+with gr.Blocks(title="AI Asset Engine Workspace", theme=gr.themes.Default(primary_hue="blue")) as demo:
+    gr.Markdown("# 📱 Retina Asset Engine Suite")
+    gr.Markdown(f"Hardware Compute Platform: **{dev_type.upper()} Mode**")
     
-    file_drop = gr.File(
-        file_count="multiple", 
-        file_types=["image"], 
-        label="📥 Drag & Drop Images Here (Up to 100 files)",
-    )
-    
-    with gr.Row():
-        run_btn = gr.Button("Upscale with ESRGAN", variant="primary", scale=4)
-        shutdown_btn = gr.Button("🛑 Shut Down", variant="stop", scale=1)
-        
-    output_log = gr.Textbox(label="Execution Summary Status Updates", lines=5)
+    session_file_paths = gr.State([])
+    session_index_pointer = gr.State(0)
+    session_directory_target = gr.State("")
 
-    run_btn.click(fn=process_uploaded_files, inputs=[file_drop], outputs=output_log)
-    shutdown_btn.click(fn=kill_server, outputs=output_log)
+    with gr.Tabs():
+        # --- TAB ONE: RECONSTRUCTION ---
+        with gr.TabItem("🤖 AI Scale Engine"):
+            gr.Markdown("### Bulk Resolution Upscaling Pipeline")
+            upscale_drop = gr.File(file_count="multiple", file_types=["image"], label="Upload bulk production frames")
+            upscale_btn = gr.Button("Execute Real-ESRGAN (4x)", variant="primary")
+            upscale_logs = gr.Textbox(label="Upscale Logs Output", lines=3)
+            upscale_btn.click(fn=process_upscale_pipeline, inputs=[upscale_drop], outputs=upscale_logs)
+
+        # --- TAB TWO: AUTOMATED INTERACTIVE MASKING ---
+        with gr.TabItem("🎨 Manual Background Removal"):
+            gr.Markdown("### Semantic AI Silhouette Segmenter")
+            
+            with gr.Row():
+                with gr.Column(scale=2):
+                    removal_drop = gr.File(file_count="multiple", file_types=["image"], label="Drag & Drop Session Source Batch")
+                    session_status = gr.Textbox(label="Photos Session Status Indicators", value="Waiting for active queue load setup...", interactive=False)
+                    
+                    with gr.Row():
+                        prev_btn = gr.Button("◀ Previous Image")
+                        next_btn = gr.Button("Next Image ▶")
+                        
+                with gr.Column(scale=3):
+                    interactive_canvas = gr.Image(type="filepath", label="Active Workspace Target View", interactive=False)
+                    strip_bg_btn = gr.Button("🔮 Run Magic Background Removal", variant="primary")
+                    mask_canvas_output = gr.Image(label="Processed Transformed Alpha Layer Review Output")
+
+            # Setup interactive layout hooks mapping
+            removal_drop.upload(
+                fn=load_removal_session,
+                inputs=[removal_drop],
+                outputs=[session_file_paths, session_index_pointer, interactive_canvas, session_status, session_directory_target]
+            )
+            prev_btn.click(
+                fn=navigate_session,
+                inputs=[gr.Number(-1, visible=False), session_file_paths, session_index_pointer, session_directory_target],
+                outputs=[session_index_pointer, interactive_canvas, session_status, session_directory_target]
+            )
+            next_btn.click(
+                fn=navigate_session,
+                inputs=[gr.Number(1, visible=False), session_file_paths, session_index_pointer, session_directory_target],
+                outputs=[session_index_pointer, interactive_canvas, session_status, session_directory_target]
+            )
+            strip_bg_btn.click(
+                fn=execute_ai_bg_removal,
+                inputs=[interactive_canvas, session_directory_target, session_file_paths, session_index_pointer],
+                outputs=[mask_canvas_output, session_status]
+            )
+
+    shutdown_btn = gr.Button("🛑 System Shutdown Workspace", variant="stop")
+    shutdown_btn.click(fn=kill_server, outputs=gr.Textbox(visible=False))
 
 if __name__ == "__main__":
     demo.launch(server_name="0.0.0.0", server_port=7860, quiet=True)
