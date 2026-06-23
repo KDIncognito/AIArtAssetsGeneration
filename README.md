@@ -21,6 +21,7 @@ Upload images, hit a button, get high-resolution print-ready assets (460 DPI) dr
 | **Output** | Timestamped folders saved directly to your Downloads directory. JPEGs at 98% quality; PNGs optimized. All output at 460 DPI. |
 
 ---
+<img width="960" height="510" alt="chroma" src="https://github.com/user-attachments/assets/f72bcfec-589b-4daf-8c60-a60ea8953fde" />
 
 ## System Requirements
 
@@ -75,6 +76,7 @@ Navigate to [http://localhost:7860](http://localhost:7860) in your browser.
 
 - **AI Scale Engine tab** → Drag & drop images → Click "Execute Real-ESRGAN (4x)" → Upscaled files appear in your `Downloads/output_<timestamp>/` folder.
 - **Manual Background Removal tab** → Upload images → Navigate through them → Click "Run Magic Background Removal" → Transparent PNGs saved to `Downloads/bg_removal_<timestamp>/`.
+<img width="960" height="510" alt="chroma 3" src="https://github.com/user-attachments/assets/b172c2a0-5b62-42b0-ac30-e3780dedfc96" />
 
 **5. Stop**
 
